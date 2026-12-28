@@ -13,7 +13,7 @@ Start a few Claude Code sessions from one, and you lose track of which is workin
 - **Hear when the whole crew is done.** You get one notification when the last of two or more child sessions that worked together finishes.
 
 <p align="center">
-  <img src="assets/cards.svg" width="460" alt="Two cards from the side pane: a session waiting for an answer about an API rate limit, and one running tests, each with its model, context, branch and worktree">
+  <img src="assets/demo.gif" width="720" alt="The line above the prompt in three states: five crabs at work, one with a question mark next to a button that says 1 waiting for you, and all of them done under green ticks">
 </p>
 
 ## Install
@@ -35,6 +35,10 @@ Use two subagents in parallel: one to summarize the README, one to list the test
 A child session is a full-size crab, a subagent a small one. Finished ones fold by kind: the sessions into one full-size crab under a green tick with a count, until you archive them in the app, and the subagents into one small crab. The crabs stand still when the system asks for reduced motion.
 
 Click the summary next to the parade to open the side pane. Each card has the full task, what that one said last, its model and effort, how much context it has used, its branch and worktree, and for a subagent its tokens and steps. The one waiting on you comes first, and the finished ones are folded into one line at the end. The link under a card opens that session in the app's main pane. For a subagent it shows the transcript in a terminal, and the background tasks pane in the desktop app. A screen reader reads the card's facts in place of the picture.
+
+<p align="center">
+  <img src="assets/cards.svg" width="460" alt="Two cards from the side pane: a session waiting for an answer about an API rate limit, and one running tests, each with its model, context, branch and worktree">
+</p>
 
 In a terminal the parade is a row of glyphs and the cards are plain text.
 
