@@ -6,7 +6,7 @@ import { cardSvg, cardText } from './card'
 import type { Theme } from './crabs'
 import { lockToClock, paradeSvg } from './crabs'
 import {
-  classifyTool, contextWindow, EFFORTS, fmtDuration, fmtTokens, langOf, modelName, projectSlug, readTail,
+  BACKGROUND_ROWS, classifyTool, contextWindow, EFFORTS, fmtDuration, fmtTokens, langOf, modelName, NO_FACTS, projectSlug, readTail,
   sessionActivity, shortName, STRINGS,
 } from './activity'
 import type { Lang, TailFacts } from './activity'
@@ -33,7 +33,7 @@ const VIEW = 'ccd_view'
 const LIVE_EVERY = 10
 const STARTS = ['mcp__ccd_session__start_session', 'mcp__ccd_session__hand_off_to_session']
 const KEEP_AGENTS = 20
-const TAIL_BYTES = '65536'
+const TAIL_BYTES = 65_536
 
 // Module state: rebuilt after a reload, and the next sync fills it again.
 let lang: Lang = 'en'
@@ -44,7 +44,7 @@ let tick = 0
 let childPending = false
 let syncing = false
 const meta = new Map<string, { model?: string; effort?: string; path?: string; createdAt?: number; worktree?: string }>()
-const tails = new Map<string, { file: string; mtime: number; facts: ReturnType<typeof readTail> }>()
+const tails = new Map<string, { file: string; mtime: number; size: number; facts: TailFacts }>()
 
 const t = () => STRINGS[lang]
 
@@ -427,7 +427,8 @@ async function syncSessions($: EngineInterface): Promise<void> {
       meta.set(row.sessionId, m)
     }
     const facts = await tailOf($, row.sessionId, m.path)
-    const isRunning = row.isRunning === true
+    // The app counts a session as running only during its turn: background work goes on after it.
+    const isRunning = row.isRunning === true || facts.background.length > 0
     sessions.push({
       id: row.sessionId,
       kind: 'session',
@@ -463,7 +464,7 @@ async function liveTails($: EngineInterface): Promise<void> {
       continue
     }
     const facts = await tailOf($, s.id, s.path)
-    const isRunning = facts.isIdle === undefined ? s.isRunning : !facts.isIdle
+    const isRunning = facts.isIdle === undefined ? s.isRunning : !facts.isIdle || facts.background.length > 0
     sessions.push({
       ...s,
       isRunning,
@@ -476,21 +477,31 @@ async function liveTails($: EngineInterface): Promise<void> {
   if (JSON.stringify(before.sessions) !== JSON.stringify(sessions)) await updateCrew($, c => ({ ...c, sessions }))
 }
 
-// The newest transcript under the session's project folder, re-read only when it changed.
+// The newest transcript under the session's project folder, re-read only when it changed. Background work can start
+// long before the tail, so the first look also picks its rows out of the whole file, and each later one reads
+// everything written since the last.
 async function tailOf($: EngineInterface, id: string, path: string | undefined): Promise<TailFacts> {
-  const empty: TailFacts = { hasPendingTool: false, isBlocked: false }
-  if (!path || !home) return empty
+  if (!path || !home) return NO_FACTS
   const dir = `${home}/.claude/projects/${projectSlug(path)}`
   const entries = await $.fs.list(dir).catch(() => [])
   const newest = entries.filter(e => e.kind === 'file' && e.name.endsWith('.jsonl')).sort((a, b) => b.mtimeMs - a.mtimeMs)[0]
-  if (!newest) return empty
+  if (!newest) return NO_FACTS
   const file = `${dir}/${newest.name}`
-  const cached = tails.get(id)
-  if (cached && cached.file === file && cached.mtime === newest.mtimeMs) return cached.facts
-  const ran = await $.process.run(['tail', '-c', TAIL_BYTES, file]).catch(() => undefined)
-  if (!ran) return cached?.facts ?? empty
-  const facts = readTail(ran.stdout)
-  tails.set(id, { file, mtime: newest.mtimeMs, facts })
+  const last = tails.get(id)
+  const cached = last?.file === file ? last : undefined
+  if (cached && cached.mtime === newest.mtimeMs) return cached.facts
+  let background = cached?.facts.background
+  if (!background) {
+    const rows = await $.process.run(['grep', '-E', BACKGROUND_ROWS, file]).catch(() => undefined)
+    if (!rows) return NO_FACTS
+    background = readTail(rows.stdout).background
+  }
+  // `tail -c +N` starts at byte N, counted from 1.
+  const from = Math.max(0, Math.min(cached?.size ?? newest.size, newest.size - TAIL_BYTES))
+  const ran = await $.process.run(['tail', '-c', `+${from + 1}`, file]).catch(() => undefined)
+  if (!ran) return cached?.facts ?? NO_FACTS
+  const facts = readTail(ran.stdout, background)
+  tails.set(id, { file, mtime: newest.mtimeMs, size: newest.size, facts })
   return facts
 }
 

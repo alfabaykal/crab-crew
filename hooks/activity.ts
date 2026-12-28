@@ -38,17 +38,56 @@ export type TailFacts = {
   model?: string
   context?: number
   isBlocked: boolean
-  // The last row is the session's answer with no tool left waiting: its turn is over. Undefined when nothing was read.
+  // The session's turn is over: its last answer stopped for good, not to call a tool. Undefined when the rows do not say.
   isIdle?: boolean
+  // Agents, commands and monitors left running in the background: the session goes on once they report.
+  background: string[]
 }
 
+export const NO_FACTS: TailFacts = { hasPendingTool: false, isBlocked: false, background: [] }
+
 type Block = { type?: string; name?: string; input?: unknown; text?: string; id?: string; tool_use_id?: string }
-type Row = { type?: string; message?: { model?: string; content?: unknown; usage?: Record<string, number> } }
+type Row = {
+  type?: string
+  message?: { model?: string; content?: unknown; usage?: Record<string, number>; stop_reason?: string | null }
+  toolUseResult?: unknown
+  content?: unknown // a queue row's own text
+}
+
+// An answer is written one row per block, each row with the answer's stop reason: a thought or a text before a
+// tool call is a row with no tool in it. These reasons say the turn goes on.
+const GOES_ON = ['tool_use', 'pause_turn', 'compaction']
+
+// Rows that start or end background work, as an extended regular expression for `grep`.
+export const BACKGROUND_ROWS = '"backgroundTaskId":"|"status":"(async|remote)_launched"|"timeoutMs":|"task_type":"|<task-notification>'
+
+// The background task a tool's result says it left running, or the one it stopped.
+function backgroundOf(result: unknown): { started?: string; stopped?: string } {
+  if (!result || typeof result !== 'object') return {}
+  const r = result as Record<string, unknown>
+  const id = (v: unknown) => (typeof v === 'string' && v ? v : undefined)
+  if (r.status === 'async_launched' || r.status === 'remote_launched') return { started: id(r.agentId) ?? id(r.taskId) }
+  // Monitor: its deadline sets it apart from the to-do tools, which name a taskId too.
+  if (typeof r.timeoutMs === 'number' && id(r.taskId)) return { started: id(r.taskId) }
+  // TaskStop.
+  if (id(r.task_type) && id(r.task_id)) return { stopped: id(r.task_id) }
+  return { started: id(r.backgroundTaskId) }
+}
+
+// The tasks a report names as over. A monitor's event is a notification too, with no status: it goes on.
+function endedTasks(content: unknown): string[] {
+  const text = typeof content === 'string' ? content : Array.isArray(content) ? (content as Block[]).map(b => (b.type === 'text' ? b.text ?? '' : '')).join('\n') : ''
+  return [...text.matchAll(/<task-notification>([\s\S]*?)<\/task-notification>/g)]
+    .filter(m => m[1]?.includes('<status>'))
+    .flatMap(m => /<task-id>([^<]+)<\/task-id>/.exec(m[1] ?? '')?.[1] ?? [])
+}
 
 // Reads the tail of a session's transcript (JSON lines, the first possibly cut): the last tool call,
 // whether it still waits for its result, the last thing the session said, its model and context.
-export function readTail(text: string): TailFacts {
-  const facts: TailFacts = { hasPendingTool: false, isBlocked: false }
+// `background` is what ran in the background before this text; reading the same rows twice changes nothing.
+export function readTail(text: string, background: readonly string[] = []): TailFacts {
+  const facts: TailFacts = { ...NO_FACTS }
+  const running = new Set(background)
   let pendingId: string | undefined
   for (const line of text.split('\n')) {
     if (!line.startsWith('{')) continue
@@ -63,7 +102,8 @@ export function readTail(text: string): TailFacts {
       if (row.message?.model && !row.message.model.startsWith('<')) facts.model = row.message.model
       const u = row.message?.usage
       if (u) facts.context = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.output_tokens ?? 0)
-      facts.isIdle = !content.some(b => b.type === 'tool_use')
+      const stop = row.message?.stop_reason
+      facts.isIdle = content.some(b => b.type === 'tool_use') ? false : stop ? !GOES_ON.includes(stop) : undefined
       for (const b of content) {
         if (b.type === 'text' && b.text?.trim()) facts.thought = squash(b.text)
         if (b.type === 'tool_use' && b.name) {
@@ -75,8 +115,16 @@ export function readTail(text: string): TailFacts {
     } else if (row.type === 'user') {
       facts.isIdle = false
       if (content.some(b => b.type === 'tool_result' && b.tool_use_id === pendingId)) pendingId = undefined
+      const { started, stopped } = backgroundOf(row.toolUseResult)
+      if (started) running.add(started)
+      if (stopped) running.delete(stopped)
+      for (const id of endedTasks(row.message?.content)) running.delete(id)
+    } else if (row.type === 'queue-operation') {
+      // A report that comes in the middle of a turn is written here and in no user row.
+      for (const id of endedTasks(row.content)) running.delete(id)
     }
   }
+  facts.background = [...running]
   facts.hasPendingTool = pendingId !== undefined
   return facts
 }
@@ -86,10 +134,12 @@ const squash = (s: string) => {
   return one.length > 220 ? one.slice(0, 219) + '…' : one
 }
 
-// A stopped session that ended on a question waits for someone; any other stopped one is done.
+// A stopped session that ended on a question waits for someone; one with work left in the background waits for that
+// work; any other stopped one is done.
 export function sessionActivity(isRunning: boolean, facts: TailFacts): Activity {
   const askedLast = facts.lastTool && facts.lastTool.name === 'AskUserQuestion' && facts.hasPendingTool
   if (askedLast || facts.isBlocked) return 'ask'
+  if (facts.isIdle && facts.background.length > 0) return 'wait'
   if (!isRunning) return 'done'
   return facts.lastTool ? classifyTool(facts.lastTool.name, facts.lastTool.input) : 'research'
 }

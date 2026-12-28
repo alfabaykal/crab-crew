@@ -301,7 +301,7 @@ test('a parent asks the app as its turn ends, then follows the child from its tr
   on('turn.complete', () => ({ text: '' }))
   on('fs.list', () => ({ value: [{ name: 't.jsonl', kind: 'file', mtimeMs: 5, isLink: false, size: 1 }] }))
   const tails: unknown[] = []
-  const answer = JSON.stringify({ type: 'assistant', message: { model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'Done.' }] } })
+  const answer = JSON.stringify({ type: 'assistant', message: { model: 'claude-sonnet-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] } })
   on('process.run', (_: unknown, e: { argv: readonly string[] }) => (e.argv[0] === 'tail' && tails.push(e), { value: { exitCode: 0, stdout: answer, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   const clock = await startWithClock($, on)
 
@@ -320,4 +320,35 @@ test('a parent asks the app as its turn ends, then follows the child from its tr
   expect(tails).toHaveLength(1)
   // Its last row is an answer with no tool waiting: the child is done.
   expect(box.value.sessions[0]?.activity).toBe('done')
+})
+
+test('a child whose turn is over keeps working in the parade until its background agent reports', async ($, on) => {
+  const box = store(on, { ...CREW, sessions: [], agents: [] }, true)
+  on('mcp.call', (_: unknown, e: { tool: string; args: { session_id?: string } }) =>
+    // The app says the child is not running: its turn is over.
+    answer(e.tool === 'list_sessions' ? [{ sessionId: 'local_c', title: 'SIS-1: child', startedBy: 'local_self', isRunning: false }] : e.args.session_id === 'self' ? { sessionId: 'local_self' } : { cwd: '/w' }))
+  const row = (o: unknown) => JSON.stringify(o) + '\n'
+  const said = (text: string) => row({ type: 'assistant', message: { model: 'claude-sonnet-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text }] } })
+  const launch = row({ type: 'user', message: { content: [] }, toolUseResult: { status: 'async_launched', agentId: 'bg' } })
+  // The launch is far behind the tail.
+  let file = launch + said('x'.repeat(100_000)) + said('Started.')
+  let mtimeMs = 1
+  on('fs.list', () => ({ value: [{ name: 't.jsonl', kind: 'file', mtimeMs, isLink: false, size: file.length }] }))
+  on('process.run', (_: unknown, e: { argv: readonly string[] }) => {
+    const stdout = e.argv[0] === 'grep'
+      ? file.split('\n').filter(l => new RegExp(e.argv[2] ?? '').test(l)).join('\n')
+      : e.argv[0] === 'tail' ? file.slice(Number(e.argv[2]) - 1) : ''
+    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  const clock = await startWithClock($, on)
+  await clock.settle()
+  expect(box.value.sessions[0]).toMatchObject({ activity: 'wait', isRunning: true })
+  await clock.advance(60_000)
+  expect(box.value.sessions[0]).toMatchObject({ activity: 'wait', isRunning: true })
+
+  // The report, then more than a tail's worth of rows before the next look.
+  file += row({ type: 'user', message: { content: '<task-notification>\n<task-id>bg</task-id>\n<status>completed</status>\n</task-notification>' } }) + said('y'.repeat(100_000)) + said('All done.')
+  mtimeMs = 2
+  await clock.advance(10_000)
+  expect(box.value.sessions[0]).toMatchObject({ activity: 'done', isRunning: false })
 })

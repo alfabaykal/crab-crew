@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { classifyTool, modelName, projectSlug, readTail, sessionActivity, shortName, STRINGS } from './activity'
+import { BACKGROUND_ROWS, classifyTool, modelName, projectSlug, readTail, sessionActivity, shortName, STRINGS } from './activity'
 
 test('tool calls map to a kind of work, never to the command itself', () => {
   expect(classifyTool('Read', { file_path: '/x' })).toBe('research')
@@ -23,8 +23,8 @@ test('tool calls map to a kind of work, never to the command itself', () => {
 })
 
 const line = (o: unknown) => JSON.stringify(o)
-const assistant = (content: unknown[], usage?: Record<string, number>) =>
-  line({ type: 'assistant', message: { model: 'claude-sonnet-5-5', content, usage } })
+const assistant = (content: { type: string; [field: string]: unknown }[], usage?: Record<string, number>, stop_reason: string | null = content.some(b => b.type === 'tool_use') ? 'tool_use' : 'end_turn') =>
+  line({ type: 'assistant', message: { model: 'claude-sonnet-5-5', content, usage, stop_reason } })
 const result = (id: string) => line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id }] } })
 
 test('the tail of a transcript gives the last call, the last words and the context', () => {
@@ -51,6 +51,57 @@ test('a stopped session is done, unless it stopped on a question', () => {
   expect(sessionActivity(false, blocked)).toBe('ask')
   const finished = readTail(assistant([{ type: 'text', text: 'Готово' }]))
   expect(sessionActivity(false, finished)).toBe('done')
+})
+
+test('a thought or a text written ahead of its tool call is not the end of the turn', () => {
+  expect(readTail(assistant([{ type: 'thinking' }], undefined, 'tool_use')).isIdle).toBe(false)
+  expect(readTail(assistant([{ type: 'text', text: 'Запускаю тесты' }], undefined, 'tool_use')).isIdle).toBe(false)
+  expect(readTail(assistant([{ type: 'text' }], undefined, 'end_turn')).isIdle).toBe(true)
+  // A row that does not say how the answer stopped leaves the question open.
+  expect(readTail(assistant([{ type: 'text' }], undefined, null)).isIdle).toBeUndefined()
+})
+
+const outcome = (toolUseResult: unknown) => line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'x' }] }, toolUseResult })
+const notice = (id: string, status?: string) =>
+  line({ type: 'user', message: { content: `<task-notification>\n<task-id>${id}</task-id>\n${status ? `<status>${status}</status>` : '<event>line</event>'}\n</task-notification>` } })
+const started = assistant([{ type: 'text' }])
+
+test('a session whose turn is over waits while its background work runs, and is done once all of it ended', () => {
+  const launched = [
+    outcome({ stdout: '', backgroundTaskId: 'cmd' }),
+    outcome({ isAsync: true, status: 'async_launched', agentId: 'agent' }),
+    outcome({ taskId: 'monitor', timeoutMs: 0, persistent: true }),
+    // A to-do item is no background work.
+    outcome({ success: true, taskId: '1', updatedFields: ['status'] }),
+    started,
+  ]
+  const waiting = readTail(launched.join('\n'))
+  expect(waiting.background).toEqual(['cmd', 'agent', 'monitor'])
+  expect(sessionActivity(true, waiting)).toBe('wait')
+
+  const some = readTail([notice('agent', 'completed'), notice('monitor'), notice('cmd', 'failed'), started].join('\n'), waiting.background)
+  expect(some.background).toEqual(['monitor'])
+  expect(sessionActivity(true, some)).toBe('wait')
+
+  const all = readTail([outcome({ message: 'Stopped', task_id: 'monitor', task_type: 'local_bash' }), started].join('\n'), some.background)
+  expect(all.background).toEqual([])
+  expect(sessionActivity(false, all)).toBe('done')
+})
+
+test('a report that comes in the middle of a turn, written as a queue row alone, ends its task', () => {
+  const queued = line({ type: 'queue-operation', operation: 'enqueue', content: '<task-notification>\n<task-id>cmd</task-id>\n<status>completed</status>\n</task-notification>' })
+  const facts = readTail([outcome({ backgroundTaskId: 'cmd' }), queued, started].join('\n'))
+  expect(facts.background).toEqual([])
+  expect(sessionActivity(false, facts)).toBe('done')
+})
+
+test('the rows picked out of the whole transcript are the ones that start or end background work', () => {
+  const picked = new RegExp(BACKGROUND_ROWS)
+  for (const row of [
+    outcome({ backgroundTaskId: 'a' }), outcome({ status: 'async_launched', agentId: 'a' }), outcome({ status: 'remote_launched', taskId: 'a' }),
+    outcome({ taskId: 'a', timeoutMs: 0 }), outcome({ task_id: 'a', task_type: 'local_bash' }), notice('a', 'completed'),
+  ]) expect(picked.test(row)).toBe(true)
+  expect(picked.test(started)).toBe(false)
 })
 
 test('names, paths and models read short', () => {
