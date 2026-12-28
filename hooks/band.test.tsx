@@ -80,7 +80,7 @@ test('the band is one line: the parade and a summary that opens and closes the s
   for (const surface of ['terminal', 'desktop'] as const) {
     const band = await $.ui.mount({ ...BAND, surface })
     const summary = await band.find({ key: 'crew' })
-    expect(summary?.text).toBe('2 исполнителя · 1 работает · 1 ждёт тебя · 1 подагент ›')
+    expect(summary?.text).toBe('2 исполнителя · 1 работает · 1 подагент ›')
     if (surface === 'desktop') {
       // Urgent first: the one waiting on you leads the parade.
       const parade = (await band.findAll({ type: 'Svg' }))[0]
@@ -94,6 +94,26 @@ test('the band is one line: the parade and a summary that opens and closes the s
     expect(open.has('crab-crew')).toBe(false)
     await band.unmount()
   }
+})
+
+test('the count of who waits for you opens the first of them in one press', { options: { language: 'ru' } }, async ($, on) => {
+  store(on, CREW)
+  const calls: unknown[] = []
+  on('mcp.call', (_: unknown, e: unknown) => (calls.push(e), { value: { isError: false, content: [{ type: 'text', text: 'ok' }] } }))
+  await start($, on)
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await band.find({ key: 'ask' }))?.text).toBe('1 ждёт тебя ›')
+  await band.press({ key: 'ask' })
+  expect(calls).toContainEqual(expect.objectContaining({ tool: 'open_session_in', args: { session_id: 'local_b', target: 'focus' } }))
+  await band.unmount()
+})
+
+test('with no one waiting for you there is no such button', async ($, on) => {
+  store(on, { ...CREW, sessions: [CREW.sessions[0]!] })
+  await start($, on)
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await band.find({ key: 'ask' })).toBeUndefined()
+  await band.unmount()
 })
 
 test('the side pane shows every card, the one waiting on you first, finished subagents folded last', { options: { language: 'ru' } }, async ($, on) => {
@@ -351,4 +371,73 @@ test('a child whose turn is over keeps working in the parade until its backgroun
   mtimeMs = 2
   await clock.advance(10_000)
   expect(box.value.sessions[0]).toMatchObject({ activity: 'done', isRunning: false })
+})
+
+// Children the app lists, each stopped or running as `running` says; a sync runs as each of this session's turns ends.
+async function crewAtWork($: any, on: any, running: Record<string, boolean>, notify: () => unknown) {
+  store(on, { ...CREW, sessions: [], agents: [] })
+  const notices: { text: string; title?: string }[] = []
+  const toasts: { text: string }[] = []
+  on('mcp.call', (_: unknown, e: { tool: string; args: { session_id?: string } }) =>
+    answer(e.tool === 'list_sessions'
+      ? Object.entries(running).map(([id, isRunning]) => ({ sessionId: id, title: `Task ${id}`, startedBy: 'local_self', isRunning }))
+      : e.args.session_id === 'self' ? { sessionId: 'local_self' } : { cwd: '/w' }))
+  on('fs.list', () => ({ value: [] }))
+  on('turn.complete', () => ({ text: '' }))
+  on('ui.notify', (_: unknown, e: { text: string }) => (notices.push(e), notify()))
+  on('ui.toast', (_: unknown, e: { text: string }) => (toasts.push(e), { value: undefined }))
+  const clock = await startWithClock($, on)
+  await clock.settle()
+  const sync = async () => {
+    await $.turn.complete({ reason: 'answer', answer: 'ok', text: '', turnId: 't' } as never)
+    await clock.settle()
+  }
+  return { notices, toasts, sync }
+}
+const SENT = () => ({ value: { isSent: true, channel: 'client' } })
+
+test('one notification when the last of the crew is done, and none again until they work again', { options: { language: 'en' } }, async ($, on) => {
+  const running: Record<string, boolean> = { a: true, b: true, old: false }
+  const { notices, toasts, sync } = await crewAtWork($, on, running, SENT)
+  running.a = false
+  await sync()
+  expect(notices).toEqual([])
+  running.b = false
+  await sync()
+  // The session done before they started is no part of it.
+  expect(notices).toEqual([expect.objectContaining({ title: 'The crew is done: 2 sessions', text: 'Task a, Task b' })])
+  await sync()
+  // One session back at work alone is no crew.
+  running.a = true
+  await sync()
+  running.a = false
+  await sync()
+  expect(notices).toHaveLength(1)
+  expect(toasts).toEqual([])
+})
+
+test('archiving the last one at work is not the crew finishing', async ($, on) => {
+  const running: Record<string, boolean> = { a: true, b: true, c: true }
+  const { notices, sync } = await crewAtWork($, on, running, SENT)
+  running.a = running.b = false
+  await sync()
+  delete running.c
+  await sync()
+  expect(notices).toEqual([])
+})
+
+test('where no notification can be sent, a toast says it', { options: { language: 'en' } }, async ($, on) => {
+  const running: Record<string, boolean> = { a: true, b: true }
+  const { toasts, sync } = await crewAtWork($, on, running, () => ({ value: { isSent: false, reason: 'no-channel' } }))
+  running.a = running.b = false
+  await sync()
+  expect(toasts.map(x => x.text)).toEqual(['The crew is done: 2 sessions. Task a, Task b'])
+})
+
+test('with notify off nothing is said', { options: { notify: false } }, async ($, on) => {
+  const running: Record<string, boolean> = { a: true, b: true }
+  const { notices, toasts, sync } = await crewAtWork($, on, running, SENT)
+  running.a = running.b = false
+  await sync()
+  expect([...notices, ...toasts]).toEqual([])
 })

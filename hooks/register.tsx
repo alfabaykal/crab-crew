@@ -43,6 +43,9 @@ let home = ''
 let tick = 0
 let childPending = false
 let syncing = false
+let isNotifying = true
+// The child sessions that worked since the crew last had nothing to do: who the "everyone is done" notice is about.
+const shift = new Set<string>()
 const meta = new Map<string, { model?: string; effort?: string; path?: string; createdAt?: number; worktree?: string }>()
 const tails = new Map<string, { file: string; mtime: number; size: number; facts: TailFacts }>()
 
@@ -55,6 +58,7 @@ export const register: Register = (on, options) => {
     home = (await $.env.get('HOME').catch(() => undefined)) ?? ''
     selfId = undefined
     tick = 0
+    isNotifying = options.notify !== false
     $.clock.every(1000, () => void heartbeat($).catch(err => $.ui.log(`crab-crew: ${String(err)}`, { to: 'debug' })))
     // A reload keeps the state, so nothing the band reads changes and the host never draws the reloaded band:
     // write the cast once, as it stands, to draw it.
@@ -179,6 +183,7 @@ export const register: Register = (on, options) => {
       ...folds.map(f => ({ kind: f.kind, activity: 'done' as const, count: f.done.length, seenAt: f.done.length === 1 ? f.done[0]?.seenAt : undefined })),
     ]
     const picture = lockToClock(paradeSvg(lineup, wall, theme), wall)
+    const asking = ordered.filter(m => m.activity === 'ask')
     const width = Number(/width="(\d+)"/.exec(picture)?.[1] ?? 0)
     const alt = [
       ...ordered.filter(m => !isDone(m)).map(m => `${m.short}: ${t().activity[m.activity]}`),
@@ -190,11 +195,16 @@ export const register: Register = (on, options) => {
     return (
       <Box flexDirection="row" alignItems="center" gap={1}>
         {parade}
+        {asking.length > 0 ? (
+          <Button key="ask" plain onPress={() => void act($, () => goToFirstAsking($, e.surface))}>
+            <Text tabular color="warning" weight="semibold">{t().summary.asking(asking.length)} ›</Text>
+          </Button>
+        ) : null}
         <Button key="crew" plain onPress={() => void act($, () => togglePane($))}>
           {summaryParts(ordered).flatMap((part, i) => [
             i > 0 ? ' · ' : '',
             // Counts that change in place keep their width: tabular figures.
-            <Text tabular color={part.isAsk ? 'warning' : part.isFail ? 'error' : undefined} weight={part.isAsk ? 'semibold' : undefined}>{part.text}</Text>,
+            <Text tabular color={part.isFail ? 'error' : undefined}>{part.text}</Text>,
           ])}
           {' ›'}
         </Button>
@@ -312,6 +322,12 @@ async function goTo($: EngineInterface, m: Member, surface: string): Promise<voi
   if (r.isError && text) refused($, text)
 }
 
+// The one that leads the parade: the first to wait for you.
+async function goToFirstAsking($: EngineInterface, surface: string): Promise<void> {
+  const first = byUrgency(visible(await read($, crew))).find(m => m.activity === 'ask')
+  if (first) await goTo($, first, surface)
+}
+
 // A refusal says what to do about it: the app refuses to switch the main pane while the cursor is in a text field,
 // and its own reason, in English, names the field; any other reason goes on as the app gave it.
 function refused($: EngineInterface, reason: string): void {
@@ -331,18 +347,17 @@ async function togglePane($: EngineInterface): Promise<void> {
 
 const GLYPH: Record<Activity, string> = { research: '🔍', code: '⌨', tests: '🧪', build: '🔨', review: '👓', ask: '❓', wait: '💤', done: '✓', error: '✗' }
 
-type Part = { text: string; isAsk?: boolean; isFail?: boolean }
+// Who waits for you is a button of its own, so the summary leaves them out.
+type Part = { text: string; isFail?: boolean }
 function summaryParts(members: Cast): Part[] {
   const s = t().summary
   const sessions = members.filter(m => m.kind === 'session').length
   const agents = members.filter(m => m.kind === 'agent').length
   const running = members.filter(m => m.isRunning && m.activity !== 'ask').length
-  const asking = members.filter(m => m.activity === 'ask').length
   const failed = members.filter(m => m.activity === 'error').length
   const parts: Part[] = []
   if (sessions > 0) parts.push({ text: s.sessions(sessions) })
   if (running > 0) parts.push({ text: s.running(running) })
-  if (asking > 0) parts.push({ text: s.asking(asking), isAsk: true })
   if (failed > 0) parts.push({ text: s.failed(failed), isFail: true })
   if (agents > 0) parts.push({ text: s.agents(agents) })
   return parts
@@ -449,7 +464,10 @@ async function syncSessions($: EngineInterface): Promise<void> {
   }
   for (const id of [...meta.keys()]) if (!children.some(c => c.sessionId === id)) { meta.delete(id); tails.delete(id) }
   // Write only what changed: an unchanged list must not redraw the band.
-  if (JSON.stringify(before.sessions) !== JSON.stringify(sessions)) await updateCrew($, c => ({ ...c, sessions }))
+  if (JSON.stringify(before.sessions) !== JSON.stringify(sessions)) {
+    await updateCrew($, c => ({ ...c, sessions }))
+    await announce($, before.sessions, sessions)
+  }
 }
 
 // Between syncs: what each child is at, as its transcript says. A finished child is looked at too, since a pause
@@ -474,7 +492,26 @@ async function liveTails($: EngineInterface): Promise<void> {
       thought: facts.thought ?? s.thought,
     })
   }
-  if (JSON.stringify(before.sessions) !== JSON.stringify(sessions)) await updateCrew($, c => ({ ...c, sessions }))
+  if (JSON.stringify(before.sessions) !== JSON.stringify(sessions)) {
+    await updateCrew($, c => ({ ...c, sessions }))
+    await announce($, before.sessions, sessions)
+  }
+}
+
+// Once, when the last of two or more sessions that worked together is done: a notification in the person's own
+// channel, or a toast where none can be sent. Archiving the last one at work finishes nothing, so it says nothing.
+async function announce($: EngineInterface, before: Member[], after: Member[]): Promise<void> {
+  for (const m of after) if (!isDone(m)) shift.add(m.id)
+  for (const id of shift) if (!after.some(m => m.id === id)) shift.delete(id)
+  if (shift.size === 0 || after.some(m => !isDone(m))) return
+  const done = after.filter(m => shift.has(m.id))
+  shift.clear()
+  const hasFinished = done.some(m => before.some(b => b.id === m.id && !isDone(b)))
+  if (!isNotifying || done.length < 2 || !hasFinished) return
+  const title = t().crewDone(done.length)
+  const names = done.map(m => m.short).join(', ')
+  const sent = await $.ui.notify(names, { title, key: 'crew-done' }).catch(() => undefined)
+  if (!sent?.isSent) $.ui.toast(`${title}. ${names}`)
 }
 
 // The newest transcript under the session's project folder, re-read only when it changed. Background work can start

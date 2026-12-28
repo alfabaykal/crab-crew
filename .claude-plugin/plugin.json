@@ -1,6 +1,6 @@
 {
   "name": "crab-crew",
-  "version": "0.2.5",
+  "version": "0.3.0",
   "description": "A parade of pixel crabs on one line above the prompt: every subagent and child session this session started, dressed for what it is doing. Click the summary for every card in the side pane.",
   "author": {
     "name": "alfabaykal",
@@ -19,6 +19,12 @@
         "en",
         "ru"
       ]
+    },
+    "notify": {
+      "type": "boolean",
+      "title": "Notify when the crew is done",
+      "description": "One notification when the last of two or more child sessions that worked together finishes",
+      "default": true
     }
   },
   "homepage": "https://github.com/alfabaykal/crab-crew",
