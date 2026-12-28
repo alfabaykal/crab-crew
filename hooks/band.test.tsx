@@ -5,7 +5,7 @@ import type { Crew } from '../types'
 const BAND = {
   plugin: 'crab-crew',
   component: 'AbovePrompt',
-  props: { hasSurvey: false, isWorking: false, maxRows: 30, bodyColumns: 100, scroll: { offset: 0, bodyRows: 30 }, view: {} },
+  props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 30, bodyColumns: 100, scroll: { offset: 0, bodyRows: 30 }, view: {} },
 } as const
 
 const PANE = {
